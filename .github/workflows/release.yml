@@ -1,0 +1,131 @@
+name: Signed Android release
+
+on:
+  workflow_run:
+    workflows: [SamVer promotion gate]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: Optional notes for a manual release of the current stage
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  detect-version:
+    name: Read promoted version
+    if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') }}
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.version.outputs.name }}
+      stage: ${{ steps.version.outputs.stage }}
+      tag: ${{ steps.version.outputs.tag }}
+      notes: ${{ steps.version.outputs.notes }}
+    steps:
+      - name: Check out current main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Read release metadata
+        id: version
+        env:
+          MANUAL_NOTES: ${{ github.event.inputs.release_notes }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from pathlib import Path
+          values = dict(line.strip().split('=', 1) for line in Path('versioning.properties').read_text().splitlines() if line.strip() and not line.lstrip().startswith('#'))
+          base = f"{values['major']}.{values['minor']}.{values['patch']}"
+          stage = values['stage'].lower()
+          name = base if stage == 'stable' else f"{base}-{stage}.{values['revision']}"
+          manual = os.environ.get('MANUAL_NOTES', '').strip()
+          notes = (manual or f"Automated SamVer {stage.title()} release for iNWEB Editor {name}.").replace("\r", " ").replace("\n", " ")
+          print(f"name={name}")
+          print(f"stage={stage}")
+          print(f"tag=v{name}")
+          print(f"notes={notes}")
+          PY
+
+  signing-check:
+    name: Check release signing setup
+    needs: detect-version
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - name: Check whether signing secrets are configured
+        id: check
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$SIGNING_KEYSTORE_PASSWORD" ] && [ -n "$SIGNING_KEY_ALIAS" ] && [ -n "$SIGNING_KEY_PASSWORD" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Signed release skipped; configure all four signing secrets to enable APK publishing."
+          fi
+
+  publish:
+    name: Test, sign, and publish APK
+    needs: [detect-version, signing-check]
+    if: ${{ needs.signing-check.outputs.ready == 'true' }}
+    runs-on: ubuntu-latest
+    # Stable is already reviewer-gated during automatic promotion; manual Stable releases are gated here too.
+    environment:
+      name: ${{ github.event_name == 'workflow_dispatch' && needs.detect-version.outputs.stage == 'stable' && 'stable-approval' || 'samver-release' }}
+    steps:
+      - name: Check out current main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android 35 packages
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Prepare signing key
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          test -n "$SIGNING_KEYSTORE_BASE64" || (echo 'Missing SIGNING_KEYSTORE_BASE64.' && exit 1)
+          test -n "$SIGNING_KEYSTORE_PASSWORD" || (echo 'Missing SIGNING_KEYSTORE_PASSWORD.' && exit 1)
+          test -n "$SIGNING_KEY_ALIAS" || (echo 'Missing SIGNING_KEY_ALIAS.' && exit 1)
+          test -n "$SIGNING_KEY_PASSWORD" || (echo 'Missing SIGNING_KEY_PASSWORD.' && exit 1)
+          echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/inweb-release.jks"
+          echo "INWEB_RELEASE_KEYSTORE=$RUNNER_TEMP/inweb-release.jks" >> "$GITHUB_ENV"
+          echo "INWEB_RELEASE_STORE_PASSWORD=$SIGNING_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "INWEB_RELEASE_KEY_ALIAS=$SIGNING_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "INWEB_RELEASE_KEY_PASSWORD=$SIGNING_KEY_PASSWORD" >> "$GITHUB_ENV"
+      - name: Run release test gate and assemble signed APK
+        run: ./gradlew --no-daemon testDebugUnitTest lint assembleRelease
+      - name: Publish GitHub Release if this tag is new
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ needs.detect-version.outputs.name }}
+          VERSION_TAG: ${{ needs.detect-version.outputs.tag }}
+          RELEASE_STAGE: ${{ needs.detect-version.outputs.stage }}
+          RELEASE_NOTES: ${{ needs.detect-version.outputs.notes }}
+        run: |
+          if gh release view "$VERSION_TAG" >/dev/null 2>&1; then
+            echo "Release $VERSION_TAG already exists; refusing to overwrite it."
+            exit 0
+          fi
+          args=("$VERSION_TAG" "app/build/outputs/apk/release/app-release.apk" --title "iNWEB Editor $VERSION_NAME" --notes "$RELEASE_NOTES")
+          if [ "$RELEASE_STAGE" != "stable" ]; then args+=(--prerelease); fi
+          gh release create "${args[@]}"
